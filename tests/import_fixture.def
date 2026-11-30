@@ -1,0 +1,4 @@
+LIBRARY import_fixture
+EXPORTS
+    fixture_named @1
+    fixture_ordinal @2 NONAME

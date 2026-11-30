@@ -139,6 +139,9 @@
     <ClCompile Include="..\Alcatraz\obfuscator\misc\cfflattener.cpp" />
     <ClCompile Include="..\Alcatraz\obfuscator\misc\custom_entry.cpp" />
     <ClCompile Include="..\Alcatraz\obfuscator\misc\iat.cpp" />
+    <ClCompile Include="..\Alcatraz\obfuscator\misc\relocations.cpp" />
+    <ClCompile Include="..\Alcatraz\obfuscator\misc\import_names.cpp" />
+    <ClCompile Include="..\Alcatraz\obfuscator\misc\unwind.cpp" />
     <ClCompile Include="..\Alcatraz\obfuscator\obfuscator.cpp" />
     <ClCompile Include="..\Alcatraz\obfuscator\passes\add.cpp" />
     <ClCompile Include="..\Alcatraz\obfuscator\passes\antidisassembly.cpp" />

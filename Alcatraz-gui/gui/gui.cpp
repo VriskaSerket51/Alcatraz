@@ -4,6 +4,7 @@
 #include "imgui/imgui_impl_dx11.h"
 
 #include "../interface/interface.h"
+#include "../interface/function_selection.h"
 
 #include <d3d11.h>
 #include <tchar.h>
@@ -12,13 +13,14 @@
 std::string path = "";
 
 int panel = 0;
-int selected_func = 0;
+int selected_func = -1;
 char func_name[1024];
 
 std::vector<pdbparser::sym_func>funcs;
 std::vector<pdbparser::sym_func>funcs_to_obfuscate;
 std::vector<std::string>logs;
 bool obf_entry_point;
+bool encode_import_names = false;
 
 void gui::render_interface() {
 	ImGuiStyle& style = ImGui::GetStyle();
@@ -46,12 +48,12 @@ void gui::render_interface() {
 				ofn.nMaxFile = MAX_PATH;
 				ofn.lpstrTitle = "Select your file.";
 				ofn.Flags = OFN_DONTADDTORECENT | OFN_FILEMUSTEXIST;
-				GetOpenFileNameA(&ofn);
+				const bool opened = GetOpenFileNameA(&ofn) != FALSE;
 
-				if (!std::filesystem::exists(filename)) {
+				if (opened && !std::filesystem::exists(filename)) {
 					MessageBoxA(0, "Couldn't find file!", "Error", 0);
 				}
-				else {
+				else if (opened) {
 					path = filename;
 					try {
 						funcs = inter::load_context(path);
@@ -60,8 +62,9 @@ void gui::render_interface() {
 					{
 						MessageBoxA(0, e.what(), "Exception", 0);
 						path = "";
+						funcs.clear();
 					}
-					selected_func = 0;
+					selected_func = funcs.empty() ? -1 : funcs.front().id;
 					funcs_to_obfuscate.clear();
 					
 				}
@@ -120,6 +123,9 @@ void gui::render_interface() {
 
 				if (ImGui::TreeNode("Misc")) {
 					ImGui::Checkbox("Obfuscate entry point", &obf_entry_point);
+					if (ImGui::Checkbox("Encode import names (EXE)", &encode_import_names) && encode_import_names)
+						obf_entry_point = true;
+					if (!obf_entry_point) encode_import_names = false;
 					ImGui::TreePop();
 				}
 
@@ -135,7 +141,7 @@ void gui::render_interface() {
 
 				if (ImGui::Button("Compile")) {
 					try {
-						inter::run_obfuscator(funcs_to_obfuscate, obf_entry_point);
+						inter::run_obfuscator(funcs_to_obfuscate, obf_entry_point, encode_import_names);
 						MessageBoxA(0, "Compiled", "Success", 0);
 					}
 					catch (std::runtime_error e)
@@ -168,31 +174,34 @@ void gui::render_interface() {
 				ImGui::Checkbox("Mutate", &func->mutateobf);
 				ImGui::Checkbox("LEA obfuscation", &func->leaobf);
 				ImGui::Checkbox("Anti disassembly", &func->antidisassembly);
+				ImGui::Checkbox("IAT call indirection", &func->iatobf);
 			}
 			else {
 
-				auto func = std::find_if(funcs.begin(), funcs.end(), [&](const pdbparser::sym_func infunc) { return infunc.id == selected_func; });
-				ImGui::Text("Name : %s", func->name.c_str());
-				ImGui::Text("Address : %x", func->offset);
-				ImGui::Text("Size : %i bytes", func->size);
+				auto func = inter::find_function(funcs, selected_func);
+				if (func == funcs.end()) {
+					ImGui::TextUnformatted("Select a function to configure.");
+				}
+				else {
+					ImGui::Text("Name : %s", func->name.c_str());
+					ImGui::Text("Address : %x", func->offset);
+					ImGui::Text("Size : %i bytes", func->size);
 
-				ImGui::Checkbox("Control flow flattening", &func->ctfflattening);
-				ImGui::Checkbox("Immediate MOV obfuscation", &func->movobf);
-				ImGui::Checkbox("Mutate", &func->mutateobf);
-				ImGui::Checkbox("LEA obfuscation", &func->leaobf);
-				ImGui::Checkbox("Anti disassembly", &func->antidisassembly);
+					ImGui::Checkbox("Control flow flattening", &func->ctfflattening);
+					ImGui::Checkbox("Immediate MOV obfuscation", &func->movobf);
+					ImGui::Checkbox("Mutate", &func->mutateobf);
+					ImGui::Checkbox("LEA obfuscation", &func->leaobf);
+					ImGui::Checkbox("Anti disassembly", &func->antidisassembly);
+					ImGui::Checkbox("IAT call indirection", &func->iatobf);
 
-				if (ImGui::Button("Add to list")) {
-
-					if (std::find_if(funcs_to_obfuscate.begin(), funcs_to_obfuscate.end(), [&](const pdbparser::sym_func infunc) {return infunc.id == func->id; }) == funcs_to_obfuscate.end()) {
-						funcs_to_obfuscate.push_back(*func);
-						funcs.erase(funcs.begin() + selected_func);
+					if (ImGui::Button("Add to list")) {
+						inter::add_function(funcs, funcs_to_obfuscate, selected_func);
 					}
 				}
 			}
 			
 			ImGui::SetCursorPosY(700);
-			ImGui::Text(path.c_str());
+			ImGui::TextUnformatted(path.c_str());
 
 			ImGui::EndChild();
 

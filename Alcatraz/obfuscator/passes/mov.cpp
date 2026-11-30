@@ -3,6 +3,8 @@
 #include <random>
 
 bool obfuscator::obfuscate_mov(std::vector<obfuscator::function_t>::iterator& function, std::vector<obfuscator::instruction_t>::iterator& instruction) {
+	// The loader must patch an intact absolute field before this instruction runs.
+	if (!instruction->absolute_relocations.empty()) return false;
 
 	if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
 
@@ -13,6 +15,7 @@ bool obfuscator::obfuscate_mov(std::vector<obfuscator::function_t>::iterator& fu
 			int bit_of_value = instruction->zyinstr.info.raw.imm->size;
 
 			auto usingregister = x86_register_map->second;
+			if (usingregister.r64() == x86::rsp) return false;
 
 			//If the datatype doesnt match the register we skip it due to our rotations. You could translate to that register but meh
 			if (bit_of_value == 8 && !usingregister.isGpb())
@@ -66,17 +69,19 @@ bool obfuscator::obfuscate_mov(std::vector<obfuscator::function_t>::iterator& fu
 			}
 			}
 
-			assm.pushf();
+			assm.pushfq();
 			assm.not_(usingregister);
 			assm.add(usingregister, random_add_val);
 			assm.xor_(usingregister, rand_xor_val);
 			assm.rol(usingregister, rand_rot_val);
-			assm.popf();
+			assm.popfq();
 
 			void* fn = nullptr;
 			auto err = rt.add(&fn, &code);
+			if (err) throw std::runtime_error("couldn't generate MOV obfuscation");
 
 			auto jitinstructions = this->instructions_from_jit((uint8_t*)fn, code.codeSize());
+			rt.release(fn);
 			instruction = function->instructions.insert(instruction + 1, jitinstructions.begin(), jitinstructions.end());
 			instruction = instruction + jitinstructions.size() - 1;
 

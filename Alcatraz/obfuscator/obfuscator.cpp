@@ -6,7 +6,6 @@ ZydisFormatter formatter;
 ZydisDecoder decoder;
 
 int obfuscator::instruction_id = 0;
-int obfuscator::function_iterator = 0;
 
 obfuscator::obfuscator(pe64* pe) {
 
@@ -21,6 +20,23 @@ obfuscator::obfuscator(pe64* pe) {
 }
 
 void obfuscator::create_functions(std::vector<pdbparser::sym_func>functions) {
+	this->functions.clear();
+	this->runtime_addr_track.clear();
+	iat_thunks.clear();
+	iat_targets.clear();
+	entry_instructions.clear();
+	original_relocations = pe->read_relocations();
+	imports = pe->read_imports();
+	original_runtime_functions.clear();
+	const auto exception = pe->get_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+	if (exception.Size) {
+		if (exception.VirtualAddress > pe->get_buffer()->size() ||
+			exception.Size > pe->get_buffer()->size() - exception.VirtualAddress ||
+			exception.Size % sizeof(RUNTIME_FUNCTION))
+			throw std::runtime_error("invalid exception directory");
+		const auto begin = reinterpret_cast<RUNTIME_FUNCTION*>(pe->get_buffer()->data() + exception.VirtualAddress);
+		original_runtime_functions.assign(begin, begin + exception.Size / sizeof(RUNTIME_FUNCTION));
+	}
 
 	auto text_section = this->pe->get_section(".text");
 
@@ -43,13 +59,44 @@ void obfuscator::create_functions(std::vector<pdbparser::sym_func>functions) {
 		auto address_to_analyze = this->pe->get_buffer()->data() + text_section->VirtualAddress + function.offset;
 		uint32_t offset = 0;
 
-		function_t new_function(function_iterator++, function.name, function.offset, function.size);
+		function_t new_function(static_cast<int>(this->functions.size()), function.name, function.offset, function.size);
+		const uint64_t begin_rva = uint64_t(text_section->VirtualAddress) + function.offset;
+		if (begin_rva >= pe->get_buffer()->size() || function.size > pe->get_buffer()->size() - begin_rva)
+			throw std::runtime_error("PDB function exceeds the image");
+		bool keep_original = false;
+		std::string keep_reason;
+		for (const auto& entry : original_runtime_functions) {
+			if (entry.EndAddress <= begin_rva || entry.BeginAddress >= begin_rva + function.size) continue;
+			if (new_function.preserve_unwind || entry.BeginAddress != begin_rva ||
+				entry.EndAddress > begin_rva + function.size || entry.UnwindData > pe->get_buffer()->size() - 4) {
+				keep_original = true;
+				keep_reason = "split or mismatched unwind range";
+				break;
+			}
+			const auto unwind = pe->get_buffer()->data() + entry.UnwindData;
+			// Handler-specific scopes, chained records, and newer unwind versions
+			// need language-specific rewriting. Keep their original code and tables.
+			if ((unwind[0] & 7) != 1 || (unwind[0] >> 3) != 0 ||
+				entry.UnwindData + 4ull + 2ull * unwind[2] > pe->get_buffer()->size()) {
+				keep_original = true;
+				keep_reason = "unwind version " + std::to_string(unwind[0] & 7) +
+					", flags " + std::to_string(unwind[0] >> 3);
+				break;
+			}
+			new_function.preserve_unwind = true;
+			new_function.original_unwind = entry;
+		}
+		if (keep_original) {
+			std::cout << "Keeping original exception-managed function: " << function.name << " (" << keep_reason << ")\n";
+			continue;
+		}
 
 		new_function.ctfflattening = function.ctfflattening;
 		new_function.movobf = function.movobf;
 		new_function.mutateobf = function.mutateobf;
 		new_function.leaobf = function.leaobf;
 		new_function.antidisassembly = function.antidisassembly;
+		new_function.iatobf = function.iatobf;
 
 		std::vector <uint64_t> runtime_addresses;
 
@@ -57,7 +104,21 @@ void obfuscator::create_functions(std::vector<pdbparser::sym_func>functions) {
 
 			instruction_t new_instruction{};
 			new_instruction.runtime_address = (uint64_t)address_to_analyze + offset;
-			new_instruction.load(function_iterator, zyinstruction, new_instruction.runtime_address);
+			new_instruction.load(new_function.func_id, zyinstruction, new_instruction.runtime_address);
+			const auto instruction_rva = begin_rva + offset;
+			const auto first_fixup = std::lower_bound(original_relocations.begin(), original_relocations.end(),
+				instruction_rva > 7 ? instruction_rva - 7 : 0,
+				[](const auto& fixup, uint64_t rva) { return fixup.rva < rva; });
+			for (auto current_fixup = first_fixup; current_fixup != original_relocations.end(); ++current_fixup) {
+				const auto& fixup = *current_fixup;
+				if (fixup.rva >= instruction_rva + zyinstruction.info.length) break;
+				const auto width = fixup.type == IMAGE_REL_BASED_DIR64 ? 8 : 4;
+				if (uint64_t(fixup.rva) + width <= instruction_rva || fixup.rva >= instruction_rva + zyinstruction.info.length)
+					continue;
+				if (fixup.rva < instruction_rva || uint64_t(fixup.rva) + width > instruction_rva + zyinstruction.info.length)
+					throw std::runtime_error("base relocation crosses an instruction boundary");
+				new_instruction.absolute_relocations.push_back({static_cast<uint32_t>(fixup.rva - instruction_rva), fixup.type});
+			}
 			if (offset == 0)
 				new_instruction.is_first_instruction = true;
 			new_function.instructions.push_back(new_instruction);
@@ -69,6 +130,8 @@ void obfuscator::create_functions(std::vector<pdbparser::sym_func>functions) {
 
 			new_function.inst_id_index[new_instruction.inst_id] = inst_index;
 		}
+		if (offset != function.size || new_function.instructions.empty())
+			throw std::runtime_error("couldn't completely decode PDB function: " + function.name);
 
 		visited_rvas.push_back(function.offset);
 		this->functions.push_back(new_function);
@@ -78,34 +141,6 @@ void obfuscator::create_functions(std::vector<pdbparser::sym_func>functions) {
 		}
 	}
 
-}
-
-void obfuscator::add_custom_entry(PIMAGE_SECTION_HEADER new_section) {
-
-
-
-	if (pe->get_path().find(".exe") != std::string::npos) {
-
-		auto jit_instructions = this->instructions_from_jit(std::bit_cast<uint8_t*>(&obfuscator::custom_main), std::bit_cast<uint64_t>(&obfuscator::custom_main_end) - std::bit_cast<uint64_t>(&obfuscator::custom_main));
-
-		for (auto inst = jit_instructions.begin(); inst != jit_instructions.end(); ++inst) {
-
-			void* address = (void*)(pe->get_buffer()->data() + new_section->VirtualAddress + this->total_size_used);
-			inst->relocated_address = (uint64_t)address;
-			memcpy(address, inst->raw_bytes.data(), inst->zyinstr.info.length);
-			this->total_size_used += inst->zyinstr.info.length;
-
-		}
-		pe->get_nt()->OptionalHeader.AddressOfEntryPoint = jit_instructions.at(0).relocated_address - (uint64_t)pe->get_buffer()->data();
-	}
-	else if (pe->get_path().find(".dll") != std::string::npos) {
-		throw std::runtime_error("File type doesn't support custom entry!\n");
-	}
-	else if (pe->get_path().find(".sys") != std::string::npos) {
-		throw std::runtime_error("File type doesn't support custom entry!\n");
-	}
-	else
-		throw std::runtime_error("File type doesn't support custom entry!\n");
 }
 
 bool obfuscator::find_inst_at_dst(uint64_t dst, instruction_t** instptr, function_t** funcptr) {
@@ -154,6 +189,7 @@ bool obfuscator::analyze_functions() {
 
 						if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instruction->zyinstr.info, &instruction->zyinstr.operands[0], instruction->runtime_address, (ZyanU64*) & absolute_address)))
 							return false;
+						instruction->location_of_data = absolute_address;
 
 						obfuscator::instruction_t* instptr;
 						obfuscator::function_t* funcptr;
@@ -216,6 +252,8 @@ void obfuscator::relocate(PIMAGE_SECTION_HEADER new_section) {
 	}
 
 	this->total_size_used = used_memory + 0x1000;
+	if (this->total_size_used > new_section->Misc.VirtualSize)
+		throw std::runtime_error("generated code exceeds output section capacity");
 }
 
 bool obfuscator::find_instruction_by_id(int funcid, int instid, instruction_t* inst) {
@@ -294,209 +332,125 @@ uint16_t rel8_to16(ZydisMnemonic mnemonic) {
 	return 0;
 }
 
-bool obfuscator::fix_relative_jmps(function_t* func) {
-
-	for (auto instruction = func->instructions.begin(); instruction != func->instructions.end(); instruction++) {
-
-		if (instruction->isjmpcall && instruction->relative.target_inst_id != -1) {
-
-			instruction_t inst{};
-
-			if (!this->find_instruction_by_id(instruction->relative.target_func_id, instruction->relative.target_inst_id, &inst)) {
-				return false;
-			}
-
-
-			switch (instruction->relative.size) {
-			case 8: {
-				signed int distance = inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length;
-				if (distance > 127 || distance < -128) {
-
-					if (instruction->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
-
-
-						instruction->raw_bytes.resize(5);
-						*(uint8_t*)(instruction->raw_bytes.data()) = 0xE9;
-						*(int32_t*)(&instruction->raw_bytes.data()[1]) = (int32_t)(inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length);
-
-						instruction->reload();
-
-						for (auto instruction2 = instruction; instruction2 != func->instructions.end(); instruction2++) {
-							instruction2->relocated_address += 3;
-						}
-
-						return this->fix_relative_jmps(func);
-
-					}
-					else {
-
-						uint16_t new_opcode = rel8_to16(instruction->zyinstr.info.mnemonic);
-
-						instruction->raw_bytes.resize(6);
-						*(uint16_t*)(instruction->raw_bytes.data()) = new_opcode;
-						*(int32_t*)(&instruction->raw_bytes.data()[2]) = (int32_t)(inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length);
-
-						instruction->reload();
-
-						for (auto instruction2 = instruction; instruction2 != func->instructions.end(); ++instruction2) {
-							instruction2->relocated_address += 4;
-						}
-
-						return this->fix_relative_jmps(func);
-					}
-
-				}
-				break;
-			}
-
-			case 16: {
-				signed int distance = inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length;
-				if (distance > 32767 || distance < -32768)
-				{
-					//Unlikely, but:
-					//Condition met? Jmp else Jmp (insert 2 jmps instead of converting conditional jump)
-					return false;
-				}
-				break;
-			}
-			case 32: {
-				signed int distance = inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length;
-				if (distance > 2147483647 || distance < -2147483648)
-				{
-					//Shouldn't be possible
-					return false;
-				}
-				break;
-			}
-			default:
-			{
-				return false;
-			}
-
-			}
-
-
-
-		}
-	}
-	return true;
+bool obfuscator::convert_relative_jmps(PIMAGE_SECTION_HEADER section) {
+    // Expanding one branch moves every subsequent function. Recompute the whole
+    // layout until no displacement needs a larger encoding.
+    for (;;) {
+        relocate(section);
+        bool expanded = false;
+        for (auto& function : functions) {
+            if (function.has_jumptables) continue;
+            for (size_t index = 0; index < function.instructions.size(); ++index) {
+                auto& instruction = function.instructions[index];
+                if (!instruction.has_relative || !instruction.isjmpcall) continue;
+                uint64_t target = instruction.location_of_data;
+                if (instruction.relative.target_inst_id != -1) {
+                    instruction_t destination{};
+                    if (!find_instruction_by_id(instruction.relative.target_func_id,
+                                                instruction.relative.target_inst_id, &destination))
+                        return false;
+                    target = destination.relocated_address;
+                    if (instruction.relative.size == 32 && destination.is_first_instruction)
+                        target = destination.runtime_address;
+                }
+                const int64_t distance = static_cast<int64_t>(target) -
+                    static_cast<int64_t>(instruction.relocated_address + instruction.zyinstr.info.length);
+                if (instruction.relative.size == 32) {
+                    if (distance < INT32_MIN || distance > INT32_MAX) return false;
+                    continue;
+                }
+                if (instruction.relative.size != 8) return false;
+                if (distance >= INT8_MIN && distance <= INT8_MAX) continue;
+                if (function.preserve_unwind && instruction.runtime_address <
+                    reinterpret_cast<uint64_t>(pe->get_buffer()->data()) + function.original_unwind.BeginAddress +
+                    pe->checked_rva(function.original_unwind.UnwindData, 4)[1])
+                    throw std::runtime_error("cannot widen a branch inside an unwind prologue");
+                const auto opcode = rel8_to16(instruction.zyinstr.info.mnemonic);
+                if (instruction.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
+                    instruction.raw_bytes = {0xE9, 0, 0, 0, 0};
+                    instruction.reload();
+                } else if (opcode) {
+                    instruction.raw_bytes = {0x0F, static_cast<uint8_t>(opcode >> 8), 0, 0, 0, 0};
+                    instruction.reload();
+                } else {
+                    // LOOP/LOOPE/LOOPNE/JRCXZ have no near form. Branch locally to
+                    // a rel32 veneer, keeping the original counter/flag semantics.
+                    instruction_t wide{}, skip{};
+                    wide.load(function.func_id, {0xE9, 0, 0, 0, 0});
+                    wide.relative.target_func_id = instruction.relative.target_func_id;
+                    wide.relative.target_inst_id = instruction.relative.target_inst_id;
+                    wide.location_of_data = instruction.location_of_data;
+                    skip.load(function.func_id, {0xEB, 5});
+                    if (index + 1 < function.instructions.size()) {
+                        skip.relative.target_func_id = function.func_id;
+                        skip.relative.target_inst_id = function.instructions[index + 1].inst_id;
+                    } else {
+                        skip.raw_bytes = {0xE9, 0, 0, 0, 0};
+                        skip.reload();
+                        skip.relative.target_inst_id = -1;
+                        skip.location_of_data = instruction.runtime_address + instruction.zyinstr.info.length;
+                    }
+                    instruction.relative.target_func_id = function.func_id;
+                    instruction.relative.target_inst_id = wide.inst_id;
+                    function.instructions.insert(function.instructions.begin() + index + 1, {skip, wide});
+                }
+                expanded = true;
+                break;
+            }
+            if (expanded) break;
+        }
+        if (!expanded) return true;
+    }
 }
-
-bool obfuscator::convert_relative_jmps() {
-	for (auto func = functions.begin(); func != functions.end(); ++func) {
-
-		if (func->has_jumptables)
-			continue;
-
-		if (!this->fix_relative_jmps(&(*func)))
-			return false;
-	}
-	return true;
+bool obfuscator::apply_relocations(PIMAGE_SECTION_HEADER section) {
+    relocate(section);
+    for (auto& function : functions) {
+        if (function.has_jumptables) continue;
+        for (auto& instruction : function.instructions) {
+            if (instruction.has_relative) {
+                uint64_t target = instruction.location_of_data;
+                if (instruction.isjmpcall && instruction.relative.target_inst_id != -1) {
+                    instruction_t destination{};
+                    if (!find_instruction_by_id(instruction.relative.target_func_id,
+                                                 instruction.relative.target_inst_id, &destination))
+                        return false;
+                    target = instruction.relative.size == 32 && destination.is_first_instruction
+                        ? destination.runtime_address : destination.relocated_address;
+                }
+                const auto distance = static_cast<int64_t>(target) -
+                    static_cast<int64_t>(instruction.relocated_address + instruction.zyinstr.info.length);
+                const auto offset = instruction.relative.offset;
+                const auto width = instruction.relative.size / 8;
+                if (offset > instruction.raw_bytes.size() || width > instruction.raw_bytes.size() - offset)
+                    return false;
+                switch (instruction.relative.size) {
+                case 8: {
+                    if (distance < INT8_MIN || distance > INT8_MAX) return false;
+                    const auto value = static_cast<int8_t>(distance);
+                    memcpy(instruction.raw_bytes.data() + offset, &value, sizeof(value));
+                    break;
+                }
+                case 16: {
+                    if (distance < INT16_MIN || distance > INT16_MAX) return false;
+                    const auto value = static_cast<int16_t>(distance);
+                    memcpy(instruction.raw_bytes.data() + offset, &value, sizeof(value));
+                    break;
+                }
+                case 32: {
+                    if (distance < INT32_MIN || distance > INT32_MAX) return false;
+                    const auto value = static_cast<int32_t>(distance);
+                    memcpy(instruction.raw_bytes.data() + offset, &value, sizeof(value));
+                    break;
+                }
+                default: return false;
+                }
+            }
+            memcpy(reinterpret_cast<void*>(instruction.relocated_address), instruction.raw_bytes.data(),
+                   instruction.zyinstr.info.length);
+        }
+    }
+    return true;
 }
-
-bool obfuscator::apply_relocations(PIMAGE_SECTION_HEADER new_section) {
-
-	this->relocate(new_section);
-
-	for (auto func = functions.begin(); func != functions.end(); ++func) {
-
-		if (func->has_jumptables)
-			continue;
-
-		for (auto instruction = func->instructions.begin(); instruction != func->instructions.end(); ++instruction) {
-
-			if (instruction->has_relative) {
-
-				if (instruction->isjmpcall) {
-
-					if (instruction->relative.target_inst_id == -1) { //Points without relocation
-
-						switch (instruction->relative.size) {
-						case 8: {
-							uint64_t dst = instruction->runtime_address + *(int8_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) + instruction->zyinstr.info.length;
-							*(int8_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int8_t)(dst - instruction->relocated_address - instruction->zyinstr.info.length);
-							break;
-						}
-						case 16: {
-							uint64_t dst = instruction->runtime_address + *(int16_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) + instruction->zyinstr.info.length;
-							*(int16_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int16_t)(dst - instruction->relocated_address - instruction->zyinstr.info.length);
-							break;
-						}
-						case 32: {
-							uint64_t dst = instruction->runtime_address + *(int32_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) + instruction->zyinstr.info.length;
-							*(int32_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int32_t)(dst - instruction->relocated_address - instruction->zyinstr.info.length);
-							break;
-						}
-						default:
-							return false;
-						}
-
-						memcpy((void*)instruction->relocated_address, instruction->raw_bytes.data(), instruction->zyinstr.info.length);
-					}
-					else {
-
-						instruction_t inst;
-						if (!this->find_instruction_by_id(instruction->relative.target_func_id, instruction->relative.target_inst_id, &inst)) {
-							return false;
-						}
-
-						switch (instruction->relative.size) {
-						case 8: {
-							*(int8_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int8_t)(inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length);
-							break;
-						}
-						case 16:
-							*(int16_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int16_t)(inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length);
-							break;
-						case 32: {
-							if (inst.is_first_instruction) //Jump to our stub in .text instead of relocated base
-								*(int32_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int32_t)(inst.runtime_address - instruction->relocated_address - instruction->zyinstr.info.length);
-							else
-								*(int32_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int32_t)(inst.relocated_address - instruction->relocated_address - instruction->zyinstr.info.length);
-							break;
-						}
-						default:
-							return false;
-						}
-
-						memcpy((void*)instruction->relocated_address, instruction->raw_bytes.data(), instruction->zyinstr.info.length);
-					}
-
-				}
-				else {
-
-					uint64_t dst = instruction->location_of_data;
-					switch (instruction->relative.size) {
-					case 8: {
-						*(int8_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int8_t)(dst - instruction->relocated_address - instruction->zyinstr.info.length);
-						break;
-					}
-					case 16: {
-						*(int16_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int16_t)(dst - instruction->relocated_address - instruction->zyinstr.info.length);
-						break;
-					}
-					case 32: {
-						*(int32_t*)(&instruction->raw_bytes.data()[instruction->relative.offset]) = (int32_t)(dst - instruction->relocated_address - instruction->zyinstr.info.length);
-						break;
-					}
-					default:
-						return false;
-					}
-
-					memcpy((void*)instruction->relocated_address, instruction->raw_bytes.data(), instruction->zyinstr.info.length);
-				}
-
-			}
-			else {
-				memcpy((void*)instruction->relocated_address, instruction->raw_bytes.data(), instruction->zyinstr.info.length);
-			}
-
-		}
-	}
-
-	return true;
-}
-
 void obfuscator::compile(PIMAGE_SECTION_HEADER new_section) {
 
 	const PIMAGE_SECTION_HEADER current_image_section = IMAGE_FIRST_SECTION(this->pe->get_nt());
@@ -514,7 +468,7 @@ void obfuscator::compile(PIMAGE_SECTION_HEADER new_section) {
 
 		auto first_instruction = func->instructions.begin();
 
-		const uint8_t jmp_shell[] = { 0xE9, 0x00, 0x00, 0x00, 0x00 };
+		uint8_t jmp_shell[] = { 0xE9, 0x00, 0x00, 0x00, 0x00 };
 
 		if (func->offset != -1) {
 			uint32_t src = text_section->VirtualAddress + func->offset;
@@ -533,7 +487,9 @@ void obfuscator::compile(PIMAGE_SECTION_HEADER new_section) {
 
 }
 
-void obfuscator::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point) {
+void obfuscator::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point, bool encode_import_names) {
+	if (encode_import_names && !obfuscate_entry_point)
+		throw std::runtime_error("import name encoding requires a custom EXE entry point");
 
 	if (!this->analyze_functions())
 		throw std::runtime_error("couldn't analyze functions");
@@ -544,7 +500,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_poi
 	code.attach(&this->assm);
 
 
-	printf("OBFUSCATING: %i\n", functions.size());
+	printf("OBFUSCATING: %zu\n", functions.size());
 
 	//Actual obfuscation passes
 
@@ -554,7 +510,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_poi
 			continue;
 
 		//Obfuscate control flow
-		if (func->ctfflattening)
+		if (func->ctfflattening && !func->preserve_unwind)
 			this->flatten_control_flow(func);
 
 		for (auto instruction = func->instructions.begin(); instruction != func->instructions.end(); instruction++) {
@@ -562,8 +518,11 @@ void obfuscator::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_poi
 
 
 			//Obfuscate IAT
-			if (instruction->isjmpcall && instruction->relative.target_inst_id == -1)
-				this->obfuscate_iat_call(func, instruction);
+			if (func->iatobf && instruction->isjmpcall && instruction->relative.target_inst_id == -1 &&
+				this->obfuscate_iat_call(func, instruction))
+				continue;
+			if (func->preserve_unwind)
+				continue;
 
 
 			//Obfuscate 0xFF instructions to throw off disassemblers
@@ -614,9 +573,11 @@ void obfuscator::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_poi
 
 	}
 
+	functions.insert(functions.end(), iat_thunks.begin(), iat_thunks.end());
+	iat_thunks.clear();
 	this->relocate(new_section);
 
-	if (!this->convert_relative_jmps())
+	if (!this->convert_relative_jmps(new_section))
 		throw std::runtime_error("couldn't convert relative jmps");
 
 	if (!this->apply_relocations(new_section))
@@ -624,14 +585,16 @@ void obfuscator::run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_poi
 
 	this->compile(new_section);
 	if (obfuscate_entry_point)
-		this->add_custom_entry(new_section);
+		this->add_custom_entry(new_section, encode_import_names);
+	emit_base_relocations(new_section);
+	emit_unwind(new_section);
 }
 
 uint32_t obfuscator::get_added_size() {
 	return this->total_size_used;
 }
 
-std::vector<obfuscator::instruction_t>obfuscator::instructions_from_jit(uint8_t* code, uint32_t size) {
+std::vector<obfuscator::instruction_t>obfuscator::instructions_from_jit(const uint8_t* code, uint32_t size) {
 
 	std::vector<instruction_t>instructions;
 
@@ -675,6 +638,9 @@ bool is_jmpcall(ZydisDecodedInstruction instr)
 	case ZYDIS_MNEMONIC_JZ:
 	case ZYDIS_MNEMONIC_JMP:
 	case ZYDIS_MNEMONIC_CALL:
+	case ZYDIS_MNEMONIC_LOOP:
+	case ZYDIS_MNEMONIC_LOOPE:
+	case ZYDIS_MNEMONIC_LOOPNE:
 		return true;
 	default:
 		return false;

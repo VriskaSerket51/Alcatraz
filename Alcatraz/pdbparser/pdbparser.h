@@ -14,7 +14,7 @@ private:
 		char PdbFileName[ANYSIZE_ARRAY];
 	};
 
-	uint8_t* module_base;
+	uint8_t* module_base = nullptr;
 
 public:
 
@@ -32,6 +32,7 @@ public:
 		bool mutateobf = true;
 		bool leaobf = true;
 		bool antidisassembly = true;
+		bool iatobf = true;
 		
 	};
 

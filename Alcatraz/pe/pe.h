@@ -1,6 +1,8 @@
 #pragma once
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <cstddef>
 #include <Windows.h>
 
 class pe64 {
@@ -11,6 +13,21 @@ private:
 	std::string path;
 
 public:
+	struct relocation_t { uint32_t rva; uint16_t type; };
+	struct import_t {
+		uint32_t slot_rva;
+		std::string dll;
+		std::string name;
+		uint16_t ordinal = 0;
+		bool by_ordinal = false;
+		bool delayed = false;
+		uint32_t dll_name_rva = 0;
+		uint32_t symbol_name_rva = 0;
+	};
+	uint8_t* checked_rva(uint64_t rva, size_t size);
+	std::string read_string(uint32_t rva);
+	std::vector<relocation_t> read_relocations();
+	std::vector<import_t> read_imports();
 
 	pe64(std::string binary_path);
 

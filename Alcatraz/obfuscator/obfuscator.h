@@ -7,13 +7,16 @@
 #include <string>
 #include <algorithm>
 #include <unordered_map>
+#include <bit>
+#include <stdexcept>
 #include <asmjit/asmjit.h>
 using namespace asmjit;
 
 class obfuscator {
-private:
+public:
 	struct instruction_t;
 	struct function_t;
+private:
 	pe64* pe;
 	struct func_id_instr_id {
 		int func_id;
@@ -22,7 +25,6 @@ private:
 	std::map<uint64_t, func_id_instr_id> runtime_addr_track;
 
 	static int instruction_id;
-	static int function_iterator;
 
 	static std::unordered_map<ZydisRegister_, x86::Gp>lookupmap;
 
@@ -31,10 +33,19 @@ private:
 	x86::Assembler assm;
 
 	std::vector<function_t>functions;
+	std::vector<function_t> iat_thunks;
+	std::map<uint64_t, std::pair<int, int>> iat_targets;
+	std::vector<RUNTIME_FUNCTION> original_runtime_functions;
+	std::vector<instruction_t> entry_instructions;
+	void emit_unwind(PIMAGE_SECTION_HEADER section);
+	std::vector<pe64::relocation_t> original_relocations;
+	std::vector<pe64::import_t> imports;
+	void emit_base_relocations(PIMAGE_SECTION_HEADER section);
 
-	uint32_t total_size_used;
+	uint32_t total_size_used = 0;
 
-	void add_custom_entry(PIMAGE_SECTION_HEADER new_section);
+	void add_custom_entry(PIMAGE_SECTION_HEADER new_section, bool encode_import_names);
+	std::vector<uint8_t> build_import_bootstrap(PIMAGE_SECTION_HEADER section);
 
 	bool find_inst_at_dst(uint64_t dst, instruction_t** instptr, function_t** funcptr);
 
@@ -46,15 +57,13 @@ private:
 
 	bool find_instruction_by_id(int funcid, int instid, instruction_t* inst);
 
-	bool fix_relative_jmps(function_t* func);
-
-	bool convert_relative_jmps();
+	bool convert_relative_jmps(PIMAGE_SECTION_HEADER section);
 
 	bool apply_relocations(PIMAGE_SECTION_HEADER new_section);
 
 	void compile(PIMAGE_SECTION_HEADER new_section);
 
-	std::vector<instruction_t>instructions_from_jit(uint8_t* code, uint32_t size);
+	std::vector<instruction_t>instructions_from_jit(const uint8_t* code, uint32_t size);
 
 	/*
 		Miscellaneous
@@ -63,8 +72,6 @@ private:
 	bool flatten_control_flow(std::vector<obfuscator::function_t>::iterator& func_iter);
 	bool obfuscate_iat_call(std::vector<obfuscator::function_t>::iterator& func_iter, std::vector<obfuscator::instruction_t>::iterator& instruction_iter);
 
-	__declspec(safebuffers)  int custom_dll_main(HINSTANCE instance, DWORD fdwreason, LPVOID reserved); void custom_dll_main_end();
-	__declspec(safebuffers)  int custom_main(int argc, char* argv[]); void custom_main_end();
 
 	/*
 		These are our actual obfuscation passes
@@ -81,7 +88,7 @@ public:
 
 	void create_functions(std::vector<pdbparser::sym_func>functions);
 
-	void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point);
+	void run(PIMAGE_SECTION_HEADER new_section, bool obfuscate_entry_point, bool encode_import_names = false);
 
 	uint32_t get_added_size();
 
@@ -105,6 +112,8 @@ public:
 		}relative;
 
 		uint64_t location_of_data;
+		struct absolute_relocation_t { uint32_t offset; uint16_t type; };
+		std::vector<absolute_relocation_t> absolute_relocations;
 
 
 		void load_relative_info();
@@ -129,6 +138,9 @@ public:
 		bool mutateobf = true;
 		bool leaobf = true;
 		bool antidisassembly = true;
+		bool iatobf = true;
+		bool preserve_unwind = false;
+		RUNTIME_FUNCTION original_unwind{};
 		bool has_jumptables = false;
 	};
 };

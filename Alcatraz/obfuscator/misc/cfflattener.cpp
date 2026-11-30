@@ -127,7 +127,7 @@ bool obfuscator::flatten_control_flow(std::vector<obfuscator::function_t>::itera
 	push_rax.inst_id = first_inst_id;
 	push_rax.is_first_instruction = false;
 	auto it = func->instructions.insert(func->instructions.begin(), push_rax);
-	instruction_t push_f{}; push_f.load(func->func_id, { 0x66, 0x9C });
+	instruction_t push_f{}; push_f.load(func->func_id, { 0x9C });
 	it = func->instructions.insert(it + 1, push_f);
 	instruction_t mov_eax_0{}; mov_eax_0.load(func->func_id, { 0xB8, 0x00,0x00,0x00,0x00 });
 	it = func->instructions.insert(it + 1, mov_eax_0);
@@ -139,7 +139,7 @@ bool obfuscator::flatten_control_flow(std::vector<obfuscator::function_t>::itera
 
 		instruction_t jne{}; jne.load(func->func_id, { 0x75, 0x08 });
 
-		instruction_t pop_f{}; pop_f.load(func->func_id, { 0x66, 0x9D });
+		instruction_t pop_f{}; pop_f.load(func->func_id, { 0x9D });
 
 		instruction_t pop_rax{}; pop_rax.load(func->func_id, { 0x58 });
 
@@ -151,8 +151,13 @@ bool obfuscator::flatten_control_flow(std::vector<obfuscator::function_t>::itera
 		it = it + 4;
 	}
 
+	// An invalid selector must not enter a block with the dispatch frame still
+	// on the stack. Valid selectors always take one of the case jumps above.
+	const auto dispatch_end = it - func->instructions.begin() + 1;
+	instruction_t invalid_selector{}; invalid_selector.load(func->func_id, {0x0F, 0x0B});
+	func->instructions.insert(func->instructions.begin() + dispatch_end, invalid_selector);
 	//Fix added jz relatives
-	for (auto inst = func->instructions.begin(); inst != it + 1; inst++) {
+	for (auto inst = func->instructions.begin(); inst != func->instructions.begin() + dispatch_end; inst++) {
 
 		if (inst->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JNZ) {
 			auto dst = inst + 4;
@@ -179,7 +184,7 @@ bool obfuscator::flatten_control_flow(std::vector<obfuscator::function_t>::itera
 			{
 				instruction_t push_rax{}; push_rax.load(func->func_id, { 0x50 });
 
-				instruction_t push_f{}; push_f.load(func->func_id, { 0x66, 0x9C });
+				instruction_t push_f{}; push_f.load(func->func_id, { 0x9C });
 
 				instruction_t mov_eax{}; mov_eax.load(func->func_id, { 0xB8, 0x00,0x00,0x00,0x00 });
 				*(uint32_t*)(&mov_eax.raw_bytes.data()[1]) = next_block->block_id;
@@ -197,7 +202,7 @@ bool obfuscator::flatten_control_flow(std::vector<obfuscator::function_t>::itera
 
 				instruction_t push_rax{}; push_rax.load(func->func_id, { 0x50 });
 
-				instruction_t push_f{}; push_f.load(func->func_id, { 0x66, 0x9C });
+				instruction_t push_f{}; push_f.load(func->func_id, { 0x9C });
 
 				instruction_t mov_eax{}; mov_eax.load(func->func_id, { 0xB8, 0x00,0x00,0x00,0x00 });
 				*(uint32_t*)(&mov_eax.raw_bytes.data()[1]) = dst_block->block_id;
@@ -219,7 +224,7 @@ bool obfuscator::flatten_control_flow(std::vector<obfuscator::function_t>::itera
 
 			instruction_t push_rax{}; push_rax.load(func->func_id, { 0x50 });
 
-			instruction_t push_f{}; push_f.load(func->func_id, { 0x66, 0x9C });
+			instruction_t push_f{}; push_f.load(func->func_id, { 0x9C });
 
 			instruction_t mov_eax{}; mov_eax.load(func->func_id, { 0xB8, 0x00,0x00,0x00,0x00 });
 			*(uint32_t*)(&mov_eax.raw_bytes.data()[1]) = next_block->block_id;

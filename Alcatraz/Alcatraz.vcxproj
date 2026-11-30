@@ -142,6 +142,9 @@
     <ClCompile Include="obfuscator\misc\cfflattener.cpp" />
     <ClCompile Include="obfuscator\misc\custom_entry.cpp" />
     <ClCompile Include="obfuscator\misc\iat.cpp" />
+    <ClCompile Include="obfuscator\misc\relocations.cpp" />
+    <ClCompile Include="obfuscator\misc\import_names.cpp" />
+    <ClCompile Include="obfuscator\misc\unwind.cpp" />
     <ClCompile Include="obfuscator\obfuscator.cpp" />
     <ClCompile Include="obfuscator\passes\add.cpp" />
     <ClCompile Include="obfuscator\passes\antidisassembly.cpp" />

@@ -19,17 +19,16 @@ std::vector<pdbparser::sym_func> inter::load_context(std::string path) {
 	return pdb.parse_functions();
 }
 
-void inter::run_obfuscator(std::vector<pdbparser::sym_func> funcs, bool obfuscate_entry_point) {
+void inter::run_obfuscator(std::vector<pdbparser::sym_func> funcs, bool obfuscate_entry_point, bool encode_import_names) {
 
 	pe64 pe(binary_path);
 	auto extension = std::filesystem::path(binary_path).extension();
 
-	std::remove((std::filesystem::path(binary_path).replace_extension().string() + ".obf" + extension.string()).c_str());
 	auto new_section = pe.create_section(".0Dev", 10000000, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
 
 	obfuscator obf(&pe);
 	obf.create_functions(funcs);
-	obf.run(new_section, obfuscate_entry_point);
+	obf.run(new_section, obfuscate_entry_point, encode_import_names);
 
 
 	pe.save_to_disk(std::filesystem::path(binary_path).replace_extension().string() + ".obf" + extension.string(), new_section, obf.get_added_size());
